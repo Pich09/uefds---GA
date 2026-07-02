@@ -23,7 +23,7 @@ dev = [
 ]
 
 [project.urls]
-Repository = "https://github.com/yourusername/uefds"
+Repository = "https://github.com/Pich09/uefds---GA"
 
 [tool.setuptools.packages.find]
 where = ["src"]

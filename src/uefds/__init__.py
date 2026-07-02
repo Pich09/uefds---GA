@@ -1,8 +1,7 @@
 """
 UEFDS — Universal Evolutionary Feature Discovery and Selection Framework
 
-Stage 1 (feature discovery) public API. Stage 2 (feature selection) will be
-added under uefds.stage2_selection following the same pattern.
+Stage 1 (feature discovery) and Stage 2 (feature selection) public API.
 
 Quick start:
 
@@ -24,6 +23,8 @@ from .fitness import (
     combined_fitness,
 )
 from .hall_of_fame import HallOfFame, HallOfFameEntry
+from .compression import CandidateFeature, compress_features, build_candidate_library
+from .stage2_selection import Stage2Config, SubsetChromosome, run_stage2
 
 __version__ = "0.1.0"
 
@@ -42,4 +43,10 @@ __all__ = [
     "combined_fitness",
     "HallOfFame",
     "HallOfFameEntry",
+    "CandidateFeature",
+    "compress_features",
+    "build_candidate_library",
+    "Stage2Config",
+    "SubsetChromosome",
+    "run_stage2",
 ]

@@ -8,6 +8,7 @@ import numpy as np
 from sklearn.datasets import load_breast_cancer
 
 from uefds import Stage1Config, run_stage1
+from uefds import visualization as viz
 
 
 def load_data():
@@ -47,7 +48,10 @@ def main():
                   f"(used {learner.uses[name]} times)")
 
     print("\nFeature presence, last generation (protected feature 0 marked *):")
-    last_presence = result["presence_history"][-1]
+    presence_history = viz.compute_presence_history(
+        result["evolution_history"], result["trees_by_id"], len(feature_names)
+    )
+    last_presence = presence_history[-1]
     for idx in sorted(last_presence, key=last_presence.get, reverse=True)[:10]:
         marker = " *" if idx == 0 else ""
         print(f"  {feature_names[idx]:<25} presence={last_presence[idx]:.2f}{marker}")

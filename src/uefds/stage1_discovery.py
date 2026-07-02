@@ -3,14 +3,16 @@ UEFDS Stage 1 — Evolutionary Feature Discovery (spec §5)
 
 Full generation loop: generate -> evaluate -> select -> breed -> mutate -> repeat.
 Includes elitism (§5.7), operator learning (§5.6), feature presence quota (§5.11),
-and the feature presence diagnostic (§5.12).
+the feature presence diagnostic (§5.12), and full lineage tracking (§5.9) via
+EvolutionHistory so any final feature can be traced back to the raw inputs
+it was built from, generation by generation.
 """
 
 from __future__ import annotations
 import numpy as np
 
 from .tree import (
-    ExpressionTree, random_population, random_terminal,
+    ExpressionTree, random_population,
     subtree_swap_two_children, combination_merge, mutate,
     BREEDING_WEIGHTS,
 )
@@ -20,12 +22,14 @@ from .fitness import (
     diversity_score, simplicity_score, combined_fitness, normalize,
 )
 from .hall_of_fame import HallOfFame, HallOfFameEntry
+from .evolution_history import EvolutionHistory
 
 
 class Stage1Config:
     def __init__(self, population_size=50, n_generations=30, elite_frac=0.2,
                  no_improve_stop=5, task="classification", weights=None,
-                 presence_quota_k=3, protected_features=None, seed=0):
+                 presence_quota_k=3, protected_features=None, seed=0,
+                 show_best_tree_each_generation=False):
         self.population_size = population_size
         self.n_generations = n_generations
         self.elite_frac = elite_frac
@@ -35,6 +39,7 @@ class Stage1Config:
         self.presence_quota_k = presence_quota_k       # spec §5.11 mechanism 1
         self.protected_features = protected_features or []  # spec §5.11 mechanism 3
         self.seed = seed
+        self.show_best_tree_each_generation = show_best_tree_each_generation
 
 
 def _tournament_select(scored: list[tuple[ExpressionTree, float]],
@@ -45,7 +50,7 @@ def _tournament_select(scored: list[tuple[ExpressionTree, float]],
 
 
 def _evaluate_population(pop: list[ExpressionTree], X: np.ndarray, y: np.ndarray,
-                          task: str, weights: dict, kept_features_cache: list) -> list[tuple]:
+                          task: str, weights: dict) -> list[tuple]:
     """Returns list of (tree, fitness, quality, diversity, simplicity)."""
     quality_fn = quality_score_classification if task == "classification" else quality_score_regression
 
@@ -56,22 +61,20 @@ def _evaluate_population(pop: list[ExpressionTree], X: np.ndarray, y: np.ndarray
         raw_quality.append(quality_fn(fv, y))
     raw_quality = normalize(np.array(raw_quality))
 
-    results = []
-    kept_so_far = []
+    results, kept_so_far = [], []
     for tree, q, fv in zip(pop, raw_quality, feature_values):
         d = diversity_score(fv, kept_so_far)
         s = simplicity_score(tree.node_count())
         fit = combined_fitness(q, d, s, weights)
         results.append((tree, fit, float(q), d, s))
-        kept_so_far.append(fv)  # subsequent diversity computed against what's kept so far
+        kept_so_far.append(fv)
     return results
 
 
-def _enforce_presence_quota(pop: list[ExpressionTree], n_features: int,
-                             quota_k: int, protected: list[int],
-                             rng: np.random.Generator):
+def _enforce_presence_quota(pop: list[ExpressionTree], quota_k: int,
+                             protected: list[int], rng: np.random.Generator):
     """Spec §5.11 mechanism 1: guarantee at least quota_k individuals contain
-    each protected feature; if under quota, mutate a random individual to include it."""
+    each protected feature."""
     for feat_idx in protected:
         count = sum(1 for t in pop if feat_idx in t.features_used())
         while count < quota_k:
@@ -90,33 +93,31 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
 
     op_learner = OperatorLearner()
     hof = HallOfFame()
-    presence_history = []  # spec §5.12
+    history = EvolutionHistory()
+    trees_by_id: dict[int, ExpressionTree] = {}
 
     pop = random_population(config.population_size, n_features, rng)
     best_fitness_so_far = -np.inf
     generations_without_improvement = 0
 
     for gen in range(config.n_generations):
-        scored = _evaluate_population(pop, X, y, config.task, config.weights, None)
+        scored = _evaluate_population(pop, X, y, config.task, config.weights)
         scored_for_selection = [(t, f) for t, f, *_ in scored]
 
-        # Operator learning update (spec §5.6)
-        op_learner.update(scored_for_selection)
+        op_learner.update(scored_for_selection)                       # spec §5.6
+        history.log_generation(gen, scored, feature_names)            # spec §5.9
 
-        # Hall of Fame update (spec §5.8, §5.9)
-        for tree, fit, q, d, s in scored:
+        for tree, fit, q, d, s in scored:                             # spec §5.8
+            trees_by_id[tree.tree_id] = tree
             hof.consider(HallOfFameEntry(
-                formula=tree.to_string(feature_names), fitness=fit,
-                quality=q, diversity=d, simplicity=s, generation=gen,
-                parent_formulas=[], feature_indices=tree.features_used(),
+                tree_id=tree.tree_id, formula=tree.to_string(feature_names),
+                fitness=fit, quality=q, diversity=d, simplicity=s,
+                generation=gen, parent_ids=list(tree.parent_ids),
+                feature_indices=tree.features_used(),
             ))
 
-        # Feature presence diagnostic (spec §5.12)
-        presence = {
-            i: sum(1 for t in pop if i in t.features_used()) / len(pop)
-            for i in range(n_features)
-        }
-        presence_history.append(presence)
+        if config.show_best_tree_each_generation:
+            history.print_generation_summary(gen)
 
         gen_best = max(f for _, f, *_ in scored)
         if gen_best > best_fitness_so_far + 1e-6:
@@ -139,6 +140,7 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
 
         breeding_ops = list(BREEDING_WEIGHTS.keys())
         breeding_probs = list(BREEDING_WEIGHTS.values())
+        next_gen_num = gen + 1
 
         while len(next_pop) < config.population_size:
             choice = rng.choice(breeding_ops, p=breeding_probs)
@@ -146,36 +148,45 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
             if choice == "subtree_swap_two_children":
                 pa = _tournament_select(scored_for_selection, rng)
                 pb = _tournament_select(scored_for_selection, rng)
-                ca, cb = subtree_swap_two_children(pa, pb, rng)
-                for c in (ca, cb):
-                    c = mutate(c, rng, n_features, op_learner)
+                ca, cb = subtree_swap_two_children(pa, pb, rng, generation=next_gen_num)
+                for pre_mutation_child in (ca, cb):
+                    history.log_individual(pre_mutation_child, feature_names=feature_names)
+                    c = mutate(pre_mutation_child, rng, n_features, op_learner, generation=next_gen_num)
+                    if c is not pre_mutation_child:
+                        history.log_individual(c, feature_names=feature_names)
                     if c.is_valid() and len(next_pop) < config.population_size:
                         next_pop.append(c)
 
             elif choice == "combination_merge":
                 pa = _tournament_select(scored_for_selection, rng)
                 pb = _tournament_select(scored_for_selection, rng)
-                child = combination_merge(pa, pb, rng, op_learner)
-                child = mutate(child, rng, n_features, op_learner)
-                if child.is_valid():
-                    next_pop.append(child)
-                else:
-                    next_pop.append(pa.clone())  # fallback
+                pre_mutation_child = combination_merge(pa, pb, rng, op_learner, generation=next_gen_num)
+                history.log_individual(pre_mutation_child, feature_names=feature_names)
+                child = mutate(pre_mutation_child, rng, n_features, op_learner, generation=next_gen_num)
+                if child is not pre_mutation_child:
+                    history.log_individual(child, feature_names=feature_names)
+                next_pop.append(child if child.is_valid() else pa.clone())
 
             else:  # mutation_only
                 parent = _tournament_select(scored_for_selection, rng)
-                child = mutate(parent.clone(), rng, n_features, op_learner, mutation_rate=1.0)
+                child = mutate(parent, rng, n_features, op_learner,
+                                mutation_rate=1.0, generation=next_gen_num)
+                if child is not parent:
+                    history.log_individual(child, feature_names=feature_names)
                 if child.is_valid():
                     next_pop.append(child)
 
-        _enforce_presence_quota(next_pop, n_features, config.presence_quota_k,
+        _enforce_presence_quota(next_pop, config.presence_quota_k,
                                  config.protected_features, rng)
-
         pop = next_pop
+
+    best_id = hof.by_overall[0].tree_id if hof.by_overall else None
 
     return {
         "hall_of_fame": hof,
         "operator_learner": op_learner,
-        "presence_history": presence_history,
+        "evolution_history": history,
         "final_population": pop,
+        "trees_by_id": trees_by_id,
+        "best_tree_id": best_id,
     }

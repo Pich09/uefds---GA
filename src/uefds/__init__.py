@@ -1,0 +1,45 @@
+"""
+UEFDS — Universal Evolutionary Feature Discovery and Selection Framework
+
+Stage 1 (feature discovery) public API. Stage 2 (feature selection) will be
+added under uefds.stage2_selection following the same pattern.
+
+Quick start:
+
+    import numpy as np
+    from uefds import Stage1Config, run_stage1
+
+    result = run_stage1(X, y, feature_names, Stage1Config(task="classification"))
+    print(result["hall_of_fame"].summary())
+"""
+
+from .stage1_discovery import Stage1Config, run_stage1
+from .tree import ExpressionTree, Node
+from .operators import OPERATORS, OPERATOR_NAMES, OperatorLearner
+from .fitness import (
+    quality_score_classification,
+    quality_score_regression,
+    diversity_score,
+    simplicity_score,
+    combined_fitness,
+)
+from .hall_of_fame import HallOfFame, HallOfFameEntry
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "Stage1Config",
+    "run_stage1",
+    "ExpressionTree",
+    "Node",
+    "OPERATORS",
+    "OPERATOR_NAMES",
+    "OperatorLearner",
+    "quality_score_classification",
+    "quality_score_regression",
+    "diversity_score",
+    "simplicity_score",
+    "combined_fitness",
+    "HallOfFame",
+    "HallOfFameEntry",
+]

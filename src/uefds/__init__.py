@@ -25,6 +25,23 @@ from .fitness import (
 from .hall_of_fame import HallOfFame, HallOfFameEntry
 from .compression import CandidateFeature, compress_features, build_candidate_library
 from .stage2_selection import Stage2Config, SubsetChromosome, run_stage2
+from .reporting import (
+    print_input_columns,
+    print_new_formulas,
+    print_final_formulas,
+    materialize_dataset,
+)
+from .iv_gate import (
+    compute_iv,
+    screen_raw_features,
+    prepare_features_from_dataframe,
+    IVFeatureStore,
+)
+from .temporal_features import (
+    detect_time_series_groups,
+    build_temporal_features,
+    augment_with_temporal_features,
+)
 
 __version__ = "0.1.0"
 
@@ -49,4 +66,15 @@ __all__ = [
     "Stage2Config",
     "SubsetChromosome",
     "run_stage2",
+    "print_input_columns",
+    "print_new_formulas",
+    "print_final_formulas",
+    "materialize_dataset",
+    "compute_iv",
+    "screen_raw_features",
+    "prepare_features_from_dataframe",
+    "IVFeatureStore",
+    "detect_time_series_groups",
+    "build_temporal_features",
+    "augment_with_temporal_features",
 ]

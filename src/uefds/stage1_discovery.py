@@ -23,13 +23,17 @@ from .fitness import (
 )
 from .hall_of_fame import HallOfFame, HallOfFameEntry
 from .evolution_history import EvolutionHistory
+from .reporting import print_input_columns, print_new_formulas, print_final_formulas
+from .iv_gate import compute_iv, screen_raw_features, IVFeatureStore
 
 
 class Stage1Config:
     def __init__(self, population_size=50, n_generations=30, elite_frac=0.2,
                  no_improve_stop=5, task="classification", weights=None,
                  presence_quota_k=3, protected_features=None, seed=0,
-                 show_best_tree_each_generation=False):
+                 show_best_tree_each_generation=False, show_columns=False,
+                 enable_iv_gate=False, iv_threshold=0.02, iv_bins=10,
+                 iv_stability_epsilon=1e-4, iv_patience=3):
         self.population_size = population_size
         self.n_generations = n_generations
         self.elite_frac = elite_frac
@@ -40,6 +44,16 @@ class Stage1Config:
         self.protected_features = protected_features or []  # spec §5.11 mechanism 3
         self.seed = seed
         self.show_best_tree_each_generation = show_best_tree_each_generation
+        self.show_columns = show_columns  # print raw/new/final column names at each checkpoint
+
+        # IV gate (binary classification only): pre-filters raw features by IV,
+        # then gates every derived feature into a cumulative store, and rolls
+        # back + stops once the store's overall (mean) IV declines or plateaus.
+        self.enable_iv_gate = enable_iv_gate
+        self.iv_threshold = iv_threshold
+        self.iv_bins = iv_bins
+        self.iv_stability_epsilon = iv_stability_epsilon
+        self.iv_patience = iv_patience
 
 
 def _tournament_select(scored: list[tuple[ExpressionTree, float]],
@@ -89,12 +103,36 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
                config: Stage1Config = None) -> dict:
     config = config or Stage1Config()
     rng = np.random.default_rng(config.seed)
+
+    iv_store = None
+    iv_gen_history: dict[int, dict] = {}
+    best_iv_gen = None
+    iv_bad_streak = 0
+
+    if config.enable_iv_gate:
+        screen = screen_raw_features(X, y, feature_names, threshold=config.iv_threshold,
+                                      bins=config.iv_bins)
+        if screen["dropped"]:
+            print(f"[IV gate] dropping {len(screen['dropped'])} raw feature(s) "
+                  f"with IV < {config.iv_threshold}:")
+            for name, iv in screen["dropped"]:
+                print(f"    {name}: IV={iv:.4f}")
+        X, feature_names = screen["X"], screen["feature_names"]
+        if X.shape[1] == 0:
+            raise ValueError("IV gate dropped every raw feature; lower iv_threshold "
+                              "or double-check the target/id column selection.")
+        print(f"[IV gate] kept {len(feature_names)} raw feature(s) with IV >= {config.iv_threshold}")
+        iv_store = IVFeatureStore(threshold=config.iv_threshold)
+
     n_features = X.shape[1]
 
     op_learner = OperatorLearner()
     hof = HallOfFame()
     history = EvolutionHistory()
     trees_by_id: dict[int, ExpressionTree] = {}
+
+    if config.show_columns:
+        print_input_columns(feature_names)
 
     pop = random_population(config.population_size, n_features, rng)
     best_fitness_so_far = -np.inf
@@ -116,8 +154,44 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
                 feature_indices=tree.features_used(),
             ))
 
+        if config.enable_iv_gate:
+            iv_survivors = []
+            for tree, fit, q, d, s in scored:
+                iv = compute_iv(tree.evaluate(X), y, bins=config.iv_bins)
+                iv_store.add_if_qualifies(tree, iv, gen, feature_names)
+                if iv >= config.iv_threshold:
+                    iv_survivors.append((tree, fit))
+
+            overall_iv = iv_store.overall_iv()
+            print(f"[IV gate][gen {gen:>3}] overall_iv={overall_iv:.4f}  "
+                  f"store_size={len(iv_store)}  survivors_this_gen={len(iv_survivors)}")
+            iv_gen_history[gen] = {"overall_iv": overall_iv, "snapshot": iv_store.snapshot()}
+            if best_iv_gen is None or overall_iv > iv_gen_history[best_iv_gen]["overall_iv"]:
+                best_iv_gen = gen
+
+            if gen > 0:
+                prev_overall = iv_gen_history[gen - 1]["overall_iv"]
+                declined = overall_iv < prev_overall - config.iv_stability_epsilon
+                stable = abs(overall_iv - prev_overall) <= config.iv_stability_epsilon
+                iv_bad_streak = iv_bad_streak + 1 if (declined or stable) else 0
+                if iv_bad_streak >= config.iv_patience:
+                    reason = "declined" if declined else "plateaued"
+                    print(f"[IV gate] overall IV {reason} for {config.iv_patience} consecutive "
+                          f"generation(s). Rolling back to gen {best_iv_gen} "
+                          f"(overall_iv={iv_gen_history[best_iv_gen]['overall_iv']:.4f}) and stopping.")
+                    iv_store.restore(iv_gen_history[best_iv_gen]["snapshot"])
+                    break
+
+            if len(iv_survivors) >= 2:
+                scored_for_selection = iv_survivors
+            else:
+                print(f"[IV gate] warning: fewer than 2 IV survivors this generation "
+                      f"({len(iv_survivors)}); breeding from full scored population instead.")
+
         if config.show_best_tree_each_generation:
             history.print_generation_summary(gen)
+        if config.show_columns:
+            print_new_formulas(history, gen, feature_names)
 
         gen_best = max(f for _, f, *_ in scored)
         if gen_best > best_fitness_so_far + 1e-6:
@@ -182,6 +256,9 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
 
     best_id = hof.by_overall[0].tree_id if hof.by_overall else None
 
+    if config.show_columns:
+        print_final_formulas(hof)
+
     return {
         "hall_of_fame": hof,
         "operator_learner": op_learner,
@@ -189,4 +266,7 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
         "final_population": pop,
         "trees_by_id": trees_by_id,
         "best_tree_id": best_id,
+        "iv_feature_store": iv_store,
+        "iv_gen_history": iv_gen_history if config.enable_iv_gate else None,
+        "raw_feature_names_kept": feature_names if config.enable_iv_gate else None,
     }

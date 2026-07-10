@@ -90,7 +90,13 @@ def test_stage2_full_pipeline_runs():
     X, y, names = data.data, data.target, list(data.feature_names)
 
     r1 = run_stage1(X, y, names, Stage1Config(population_size=15, n_generations=3, seed=0))
-    candidates = build_candidate_library(r1["hall_of_fame"], r1["trees_by_id"], X, names, top_n=10)
+    # Stage 1 may promote prior formulas into the terminal pool
+    # (include_parent_terminals defaults on), so trees can reference more
+    # columns than the original raw X — re-evaluate against X_used/
+    # feature_names_used, not the original X, to stay correct regardless.
+    candidates = build_candidate_library(
+        r1["hall_of_fame"], r1["trees_by_id"], r1["X_used"], r1["feature_names_used"], top_n=10
+    )
     assert len(candidates) > 0
 
     X_cand = np.column_stack([c.values for c in candidates])

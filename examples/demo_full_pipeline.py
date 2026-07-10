@@ -38,9 +38,13 @@ def main():
     print("\n" + "=" * 70)
     print("COMPRESSION")
     print("=" * 70)
+    # Use X_used/feature_names_used, not the original X/feature_names: Stage 1
+    # may have promoted its own best formulas into the terminal pool
+    # (Stage1Config.include_parent_terminals, default on), so some trees
+    # reference columns beyond the original raw feature matrix.
     candidates = build_candidate_library(
         stage1_result["hall_of_fame"], stage1_result["trees_by_id"],
-        X, feature_names, tau=0.9, top_n=30,
+        stage1_result["X_used"], stage1_result["feature_names_used"], tau=0.9, top_n=30,
     )
     print(f"{len(candidates)} candidate features survived compression")
 

@@ -1,10 +1,12 @@
 # UEFDS: Universal Evolutionary Feature Discovery and Selection Framework
 
-UEFDS is a feature-evolution pipeline for automated feature engineering:
+UEFDS is a feature-evolution pipeline for automated feature engineering, purpose-built for credit/behavioral-scoring-style tabular data:
 
-1. Stage 1 creates many new feature formulas from your raw features.
-2. Compression keeps only distinct survivors (removes near-duplicates).
-3. Stage 2 chooses the final survivor subset for model training and usage.
+0. (Optional) Temporal aggregation collapses wide monthly history columns (e.g. `balance_m1..m12`) into last-month/windowed avg/min/max/occurrence features.
+1. (Optional) IV pre-filter drops raw features with no real signal before Stage 1 ever runs.
+2. Stage 1 creates many new feature formulas from your raw features, optionally gated by Information Value (IV) and reusing its own best formulas as new terminals ("parent-terminal promotion").
+3. Compression keeps only distinct survivors (removes near-duplicates).
+4. Stage 2 chooses the final survivor subset for model training and usage.
 
 The goal is to produce a large, useful feature library for users to reuse, then a compact final subset for deployment, with lineage tracking so every surviving feature can be traced back to its parents.
 
@@ -101,12 +103,16 @@ stage1_result = run_stage1(
 
 print(stage1_result["hall_of_fame"].summary(n=5))
 
-# Compress Hall of Fame into candidate library
+# Compress Hall of Fame into candidate library.
+# Use X_used/feature_names_used, not the original X/feature_names: Stage 1
+# may have promoted its own best formulas into the terminal pool
+# (Stage1Config.include_parent_terminals, default on), so some trees
+# reference columns beyond the original raw feature matrix.
 candidates = build_candidate_library(
     stage1_result["hall_of_fame"],
     stage1_result["trees_by_id"],
-    X,
-    feature_names,
+    stage1_result["X_used"],
+    stage1_result["feature_names_used"],
     tau=0.9,
     top_n=30,
 )
@@ -136,7 +142,103 @@ for f in stage2_result["best_formulas"]:
 print("Final metrics:", stage2_result["final_metrics"])
 ```
 
-## 5) Stage 1: Feature Discovery
+## 5) Temporal Aggregation (Optional Preprocessing)
+
+Behavioral/credit data is often wide-format monthly history: `balance_m1..m12`, `payment_status_m1..m12`, with `m1` = most recent month. `augment_with_temporal_features` auto-detects these groups and collapses each one into last-month plus windowed summary features, so Stage 1 gets compact, information-dense terminals instead of 12 raw monthly columns per attribute.
+
+```python
+from uefds import augment_with_temporal_features
+
+X_aug, feature_names_aug = augment_with_temporal_features(
+    X, feature_names, windows=(3, 5, 6), drop_raw_monthly_columns=True,
+)
+```
+
+For a detected group `<base>_m<N>`, each window `w` produces:
+
+- `<base>_last_month` (from `m1`, emitted once regardless of window list)
+- `<base>_avg_last_{w}m`, `<base>_min_last_{w}m`, `<base>_max_last_{w}m`
+- `<base>_zero_or_missing_count_last_{w}m`
+
+If a group has fewer months than a requested window, the window falls back to whatever history is actually available (partial-window aggregation) rather than erroring. Detection uses the regex `^(?P<base>.+?)_[mM](?:onth)?(?P<n>\d+)$` by default (`detect_time_series_groups` exposes the raw grouping if you need to inspect it first).
+
+## 6) IV Pre-Filter and In-Loop IV Gate (Optional, Binary Classification)
+
+For credit/behavioral scoring, [Information Value (IV)](https://en.wikipedia.org/wiki/Weight_of_evidence) is a standard pre-modeling screen. UEFDS supports IV at two points:
+
+**Pre-filter, before Stage 1 runs at all** — drop raw features with IV below a threshold so the GA never wastes generations on noise:
+
+```python
+from uefds import screen_raw_features
+
+screen = screen_raw_features(X, y, feature_names, threshold=0.02)
+X_kept, names_kept = screen["X"], screen["feature_names"]
+print(f"{len(screen['dropped'])} columns dropped:", screen["dropped"])
+```
+
+**In-loop gate, during Stage 1** — every derived feature's IV is checked each generation; qualifiers accumulate in a growing `IVFeatureStore`, and the run tracks "overall IV" (mean IV across the store) generation by generation. If overall IV declines, or stays flat for `iv_patience` consecutive generations, Stage 1 rolls back to the best generation's feature store and stops early:
+
+```python
+from uefds import Stage1Config, run_stage1
+
+config = Stage1Config(
+    task="classification",
+    enable_iv_gate=True,
+    iv_threshold=0.02,       # per-feature IV floor to enter the store
+    iv_bins=10,              # quantile bins for WOE/IV (falls back to exact-value bins when a feature has few unique values)
+    iv_stability_epsilon=1e-4,  # overall-IV change below this counts as "stable", not "improving"
+    iv_patience=3,            # consecutive non-improving generations before rollback + stop
+)
+result = run_stage1(X, y, feature_names, config)
+
+store = result["iv_feature_store"]
+print(f"IV store: {len(store)} features, overall IV={store.overall_iv():.4f}")
+print(result["iv_gen_history"])  # per-generation overall IV trace
+```
+
+`compute_iv` (WOE/IV core) and `prepare_features_from_dataframe` (pandas convenience loader that splits off a target and optional id column) are also exported directly if you want to compute IV outside the gate.
+
+## 7) Parent-Terminal Promotion (Stage 1 Terminal Pool Growth)
+
+By default (`Stage1Config.include_parent_terminals=True`), each generation's elite trees are evaluated and appended to the working feature matrix as new columns, so later generations can reference a strong evolved formula directly as a single leaf — not only recombine it via whole-subtree crossover. This lets Stage 1 build on its own best discoveries instead of only ever combining raw features.
+
+```python
+config = Stage1Config(
+    task="classification",
+    include_parent_terminals=True,
+    max_parent_terminals=6,        # cap on total promoted-parent columns (None = uncapped)
+    parent_iv_threshold=0.05,      # optional: only promote elites whose IV clears this bar (binary target only)
+)
+result = run_stage1(X, y, feature_names, config)
+
+print(f"parents promoted: {len(result['parent_terminal_ids'])}")
+print(f"terminal pool size: {result['X_used'].shape[1]}")  # n_raw_features + promoted parents
+```
+
+Because the terminal pool can grow beyond the original raw `X`, always use `result["X_used"]` / `result["feature_names_used"]` — never the original `X`/`feature_names` — for anything downstream that re-evaluates Stage 1 trees (compression, `materialize_dataset`, visualization). `result["n_raw_features"]` tells you how many of those columns are original raw features vs. promoted parents.
+
+## 8) Column Reporting and Dataset Materialization
+
+`Stage1Config(show_columns=True)` prints the input column names before Stage 1 starts, the newly created formulas each generation, and the final Hall of Fame formulas at the end — useful for following what the GA is actually building without digging through tree objects. The same building blocks are exported individually:
+
+```python
+from uefds import print_input_columns, print_new_formulas, print_final_formulas, materialize_dataset
+
+print_input_columns(feature_names)
+print_new_formulas(result["evolution_history"], generation=3, feature_names=result["feature_names_used"])
+print_final_formulas(result["hall_of_fame"], n=10)
+
+# Explicitly compute a real dataset from chosen formulas (raw feature values -> derived columns)
+dataset = materialize_dataset(
+    result["trees_by_id"], tree_ids=[result["best_tree_id"]],
+    X=result["X_used"], feature_names=result["feature_names_used"],
+    show_data=True, n_preview=5,
+)
+dataset["columns"]  # formula strings, one per selected tree
+dataset["data"]     # ndarray, one column per selected tree
+```
+
+## 9) Stage 1: Feature Discovery
 
 ### What evolves in Stage 1
 
@@ -194,6 +296,12 @@ run_stage1 returns:
 - final_population: last generation trees
 - trees_by_id: dictionary of created trees by tree_id
 - best_tree_id: best overall tree_id from Hall of Fame
+- iv_feature_store: cumulative `IVFeatureStore` of every feature that ever cleared the IV gate (populated even if `enable_iv_gate=False`, just without gating)
+- iv_gen_history: per-generation overall-IV trace, or `None` if `enable_iv_gate=False`
+- raw_feature_names_kept: raw feature names that survived the pre-Stage-1 IV filter (before any parent-terminal growth)
+- X_used / feature_names_used: the feature matrix and names actually referenced by Stage 1 trees, including any promoted parent terminals — use these, not the original `X`/`feature_names`, for any downstream re-evaluation
+- n_raw_features: how many leading columns of `X_used` are original raw features (the rest are promoted parents)
+- parent_terminal_ids: tree_ids of elites that were promoted into the terminal pool
 
 If your goal is to create more features for downstream usage, focus on:
 
@@ -201,7 +309,7 @@ If your goal is to create more features for downstream usage, focus on:
 - trees_by_id (full feature objects)
 - build_candidate_library(...) output (clean, reusable candidate features)
 
-## 6) Compression Layer
+## 10) Compression Layer
 
 Compression keeps only distinct feature survivors before Stage 2.
 
@@ -226,7 +334,7 @@ Each compressed candidate stores:
 - values
 - complexity (tree node count)
 
-## 7) Stage 2: Feature Subset Selection
+## 11) Stage 2: Feature Subset Selection
 
 Stage 2 chromosome = a subset choice over compressed feature survivors.
 
@@ -273,7 +381,7 @@ run_stage2 returns:
 - final_model (trained XGBoost model)
 - final_metrics
 
-## 8) Lineage and Interpretability
+## 12) Lineage and Interpretability
 
 UEFDS tracks ancestry in both stages.
 
@@ -287,7 +395,7 @@ stage1_result["evolution_history"].print_lineage(stage1_result["best_tree_id"])
 stage2_result["selection_history"].print_lineage(stage2_result["best_subset_id"])
 ```
 
-## 9) Visualization
+## 13) Visualization
 
 Run the visualization demo:
 
@@ -303,7 +411,7 @@ It generates figures in examples/viz_out for:
 - feature presence curves
 - lineage graph
 
-## 10) Example Scripts
+## 14) Example Scripts
 
 - examples/demo_stage1.py
   - Stage 1 only
@@ -316,20 +424,25 @@ It generates figures in examples/viz_out for:
 - examples/demo_visualization.py
   - Stage 1 with plotting pipeline
 
-## 11) Running Tests
+## 15) Running Tests
 
 ```bash
 pytest -q
 ```
 
-## 12) Repository Layout
+See `TEST_REPORT.md` and `TEST_REPORT_BUREAU.md` for full end-to-end runs (synthetic balance/payment data and synthetic credit-bureau data respectively) exercising the entire pipeline, including the IV gate, temporal aggregation, and parent-terminal promotion together, with real captured output.
+
+## 16) Repository Layout
 
 - src/uefds/operators.py: operator library and operator learner
 - src/uefds/tree.py: expression-tree chromosome and genetic ops
 - src/uefds/fitness.py: Stage 1 scoring
 - src/uefds/hall_of_fame.py: top-discovery archive
 - src/uefds/evolution_history.py: lineage and generation logs
-- src/uefds/stage1_discovery.py: Stage 1 loop
+- src/uefds/stage1_discovery.py: Stage 1 loop (IV gate, parent-terminal promotion)
+- src/uefds/iv_gate.py: Information Value / WOE scoring, raw-feature pre-filter, cumulative IVFeatureStore
+- src/uefds/temporal_features.py: monthly time-series column detection and windowed aggregation
+- src/uefds/reporting.py: column/formula printing and materialize_dataset
 - src/uefds/compression.py: correlation clustering compression
 - src/uefds/model_engine.py: XGBoost training and CV scoring
 - src/uefds/shap_layer.py: SHAP importance and redundancy logic
@@ -337,19 +450,23 @@ pytest -q
 - src/uefds/visualization.py: plotting utilities
 - src/uefds/__init__.py: package API exports
 
-## 13) Practical Notes
+## 17) Practical Notes
 
 - Seed all runs for reproducibility using Stage1Config.seed and Stage2Config.seed.
 - Candidate count and Stage 2 population size strongly affect runtime.
 - Start with small generation counts while iterating.
 - Increase top_n and Stage 2 generations for stronger final search when ready.
+- IV gate and parent-terminal `parent_iv_threshold` both require a binary target — they raise if `task != "classification"` or `y` isn't binary.
+- Whenever `include_parent_terminals=True` (the default), downstream code that re-evaluates trees must use `result["X_used"]`/`result["feature_names_used"]`, not the original `X`/`feature_names` — see section 7.
 
-## 14) Minimal Troubleshooting
+## 18) Minimal Troubleshooting
 
 - Import errors for xgboost/shap: install with pip install -e ".[dev,viz]".
 - Empty candidate library: increase top_n, reduce compression strictness (lower tau), or increase Stage 1 generations.
 - Very slow Stage 2: reduce population_size, n_generations, or cv_folds.
+- IndexError referencing a feature index during compression/visualization/materialization: you're passing the original `X`/`feature_names` instead of `result["X_used"]`/`result["feature_names_used"]` from a Stage 1 run that promoted parent terminals.
+- IV gate raises on a non-binary target: IV/WOE is only defined for binary classification; leave `enable_iv_gate=False` and `parent_iv_threshold=None` for regression or multiclass tasks.
 
-## 15) License
+## 19) License
 
 MIT

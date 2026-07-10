@@ -75,6 +75,14 @@ class Node:
     def evaluate(self, X: np.ndarray) -> np.ndarray:
         """X: (n_samples, n_features) array. Returns (n_samples,) array."""
         if self.is_terminal():
+            if self.feature_idx >= X.shape[1]:
+                raise IndexError(
+                    f"feature_idx {self.feature_idx} is out of range for X with "
+                    f"{X.shape[1]} columns. If Stage1Config.include_parent_terminals "
+                    f"was enabled, this tree may reference a promoted parent-feature "
+                    f"column — evaluate it against run_stage1()'s returned 'X_used' "
+                    f"matrix (and 'feature_names_used' for labels), not the original raw X."
+                )
             return X[:, self.feature_idx].astype(float)
         func, arity = OPERATORS[self.op]
         args = [c.evaluate(X) for c in self.children]
@@ -82,7 +90,7 @@ class Node:
 
     def to_string(self, feature_names: list[str] | None = None) -> str:
         if self.is_terminal():
-            if feature_names:
+            if feature_names and self.feature_idx < len(feature_names):
                 return feature_names[self.feature_idx]
             return f"X{self.feature_idx}"
         args = ", ".join(c.to_string(feature_names) for c in self.children)
@@ -99,7 +107,8 @@ class Node:
             └─ sqrt
                └─ X2
         """
-        label = (feature_names[self.feature_idx] if (self.is_terminal() and feature_names)
+        label = (feature_names[self.feature_idx]
+                  if (self.is_terminal() and feature_names and self.feature_idx < len(feature_names))
                   else (f"X{self.feature_idx}" if self.is_terminal() else self.op))
         connector = "" if is_root else ("└─ " if is_last else "├─ ")
         line = f"{prefix}{connector}{label}\n"

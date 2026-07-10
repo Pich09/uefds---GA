@@ -29,7 +29,13 @@ import numpy as np
 
 def compute_iv(feature_values: np.ndarray, y: np.ndarray, bins: int = 10,
                 epsilon: float = 1e-6) -> float:
-    """Standard WOE/IV: requires a binary target. IV(f) = sum_bins (%good - %bad) * ln(%good/%bad)."""
+    """Standard WOE/IV: requires a binary target. IV(f) = sum_bins (%good - %bad) * ln(%good/%bad).
+
+    Low-cardinality features (e.g. binary flags, or anything with <= `bins`
+    distinct values) are binned on their exact unique values rather than
+    quantile edges — quantile binning on a skewed binary column can collapse
+    to a single edge and silently zero out a genuinely informative flag.
+    """
     x = np.asarray(feature_values, dtype=float)
     y = np.asarray(y)
     classes = np.unique(y)
@@ -42,11 +48,16 @@ def compute_iv(feature_values: np.ndarray, y: np.ndarray, bins: int = 10,
     if total_pos == 0 or total_neg == 0 or np.std(x) < 1e-12:
         return 0.0
 
-    edges = np.unique(np.quantile(x, np.linspace(0, 1, bins + 1)))
-    if len(edges) < 3:
-        return 0.0  # not enough distinct values to bin meaningfully
+    unique_vals = np.unique(x)
+    if len(unique_vals) <= bins:
+        bin_idx = np.searchsorted(unique_vals, x)
+    else:
+        edges = np.unique(np.quantile(x, np.linspace(0, 1, bins + 1)))
+        if len(edges) < 3:
+            bin_idx = np.searchsorted(unique_vals, x)  # still degenerate quantiles; bin by exact value
+        else:
+            bin_idx = np.digitize(x, edges[1:-1], right=True)
 
-    bin_idx = np.digitize(x, edges[1:-1], right=True)
     iv = 0.0
     for b in np.unique(bin_idx):
         mask = bin_idx == b
@@ -67,8 +78,10 @@ def screen_raw_features(X: np.ndarray, y: np.ndarray, feature_names: list[str],
     for i, name in enumerate(feature_names):
         iv = compute_iv(X[:, i], y, bins=bins)
         iv_by_name[name] = iv
-        (kept_idx if iv >= threshold else dropped).append(i if iv >= threshold else (name, iv))
-    dropped = [d for d in dropped if isinstance(d, tuple)]
+        if iv >= threshold:
+            kept_idx.append(i)
+        else:
+            dropped.append((name, iv))
     return {
         "X": X[:, kept_idx],
         "feature_names": [feature_names[i] for i in kept_idx],

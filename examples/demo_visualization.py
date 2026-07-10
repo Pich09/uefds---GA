@@ -38,17 +38,24 @@ def main():
     result = run_stage1(X, y, feature_names, config)
     history = result["evolution_history"]
     trees_by_id = result["trees_by_id"]
+    # Stage 1 may have promoted prior generations' best formulas into the
+    # terminal pool (Stage1Config.include_parent_terminals, default on), so
+    # trees can reference more columns than the original raw feature_names
+    # covers. Use the extended names/matrix for anything that labels or
+    # re-evaluates trees; plot_feature_presence is the one exception below,
+    # since it's specifically a raw-feature diagnostic (spec §5.12).
+    feature_names_used = result["feature_names_used"]
 
     print(result["hall_of_fame"].summary(n=5))
 
     # 1. Single best-of-run tree
     best_id = result["best_tree_id"]
-    fig, ax = viz.plot_tree(trees_by_id[best_id], feature_names=feature_names,
+    fig, ax = viz.plot_tree(trees_by_id[best_id], feature_names=feature_names_used,
                              highlight_features={0})
     fig.savefig(os.path.join(OUT_DIR, "01_best_tree.png"), dpi=130)
 
     # 2. Generation-by-generation gallery of the best individual each round
-    fig, axes = viz.plot_generation_gallery(history, trees_by_id, feature_names=feature_names)
+    fig, axes = viz.plot_generation_gallery(history, trees_by_id, feature_names=feature_names_used)
     fig.savefig(os.path.join(OUT_DIR, "02_generation_gallery.png"), dpi=130)
 
     # 3. Fitness evolution curve

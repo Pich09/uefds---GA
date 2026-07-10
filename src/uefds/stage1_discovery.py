@@ -33,7 +33,9 @@ class Stage1Config:
                  presence_quota_k=3, protected_features=None, seed=0,
                  show_best_tree_each_generation=False, show_columns=False,
                  enable_iv_gate=False, iv_threshold=0.02, iv_bins=10,
-                 iv_stability_epsilon=1e-4, iv_patience=3):
+                 iv_stability_epsilon=1e-4, iv_patience=3,
+                 include_parent_terminals=True, max_parent_terminals=None,
+                 parent_iv_threshold=None):
         self.population_size = population_size
         self.n_generations = n_generations
         self.elite_frac = elite_frac
@@ -54,6 +56,16 @@ class Stage1Config:
         self.iv_bins = iv_bins
         self.iv_stability_epsilon = iv_stability_epsilon
         self.iv_patience = iv_patience
+
+        # Terminals aren't limited to raw input columns: each generation's
+        # elite "parent" individuals get appended to the working feature
+        # matrix as new terminal columns, so later generations can pick a
+        # strong parent formula as a leaf directly, not only recombine it
+        # via whole-subtree crossover/merge.
+        self.include_parent_terminals = include_parent_terminals
+        self.max_parent_terminals = max_parent_terminals  # None = uncapped; else total promoted-parent cap
+        self.parent_iv_threshold = parent_iv_threshold    # None = no IV gate on promotion; else min IV to qualify
+                                                            # (requires a binary target, same as enable_iv_gate)
 
 
 def _tournament_select(scored: list[tuple[ExpressionTree, float]],
@@ -108,6 +120,7 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
     iv_gen_history: dict[int, dict] = {}
     best_iv_gen = None
     iv_bad_streak = 0
+    raw_feature_names_kept = None
 
     if config.enable_iv_gate:
         screen = screen_raw_features(X, y, feature_names, threshold=config.iv_threshold,
@@ -123,8 +136,11 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
                               "or double-check the target/id column selection.")
         print(f"[IV gate] kept {len(feature_names)} raw feature(s) with IV >= {config.iv_threshold}")
         iv_store = IVFeatureStore(threshold=config.iv_threshold)
+        raw_feature_names_kept = list(feature_names)
 
     n_features = X.shape[1]
+    n_raw_features = n_features
+    parent_terminal_ids: set[int] = set()
 
     op_learner = OperatorLearner()
     hof = HallOfFame()
@@ -212,6 +228,27 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
         n_elite = max(1, int(config.elite_frac * config.population_size))
         next_pop = [t.clone() for t, _ in scored_for_selection[:n_elite]]
 
+        if config.include_parent_terminals:
+            new_cols, new_names = [], []
+            for elite, _ in scored_for_selection[:n_elite]:  # already sorted best-first
+                if elite.tree_id in parent_terminal_ids:
+                    continue
+                if (config.max_parent_terminals is not None
+                        and len(parent_terminal_ids) >= config.max_parent_terminals):
+                    break
+                fv = elite.evaluate(X)
+                if config.parent_iv_threshold is not None:
+                    iv = compute_iv(fv, y, bins=config.iv_bins)
+                    if iv < config.parent_iv_threshold:
+                        continue
+                parent_terminal_ids.add(elite.tree_id)
+                new_cols.append(fv)
+                new_names.append(elite.to_string(feature_names))
+            if new_cols:
+                X = np.column_stack([X] + new_cols)
+                feature_names = feature_names + new_names
+                n_features = X.shape[1]
+
         breeding_ops = list(BREEDING_WEIGHTS.keys())
         breeding_probs = list(BREEDING_WEIGHTS.values())
         next_gen_num = gen + 1
@@ -268,5 +305,9 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
         "best_tree_id": best_id,
         "iv_feature_store": iv_store,
         "iv_gen_history": iv_gen_history if config.enable_iv_gate else None,
-        "raw_feature_names_kept": feature_names if config.enable_iv_gate else None,
+        "raw_feature_names_kept": raw_feature_names_kept,
+        "X_used": X,
+        "feature_names_used": feature_names,
+        "n_raw_features": n_raw_features,
+        "parent_terminal_ids": parent_terminal_ids,
     }

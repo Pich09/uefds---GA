@@ -55,7 +55,9 @@ def _tree_layout(node: Node, feature_names=None, depth: int = 0, x_counter=None)
     if node.is_terminal():
         x = x_counter[0]
         x_counter[0] += 1
-        label = feature_names[node.feature_idx] if feature_names else f"X{node.feature_idx}"
+        label = (feature_names[node.feature_idx]
+                  if feature_names and node.feature_idx < len(feature_names)
+                  else f"X{node.feature_idx}")
         positions.append((node, x, -depth, label, True))
         return positions, edges, x
 
@@ -217,7 +219,14 @@ def plot_fitness_evolution(evolution_history, ax=None, figsize=(8, 4.5)):
 def compute_presence_history(evolution_history, trees_by_id, n_features):
     """Derives Presence(x, g) for every raw feature x and generation g,
     directly from generation_population_ids + trees_by_id — this is the
-    same data the framework already tracks, just reshaped for plotting."""
+    same data the framework already tracks, just reshaped for plotting.
+
+    Only tracks indices < n_features (the original raw features). If
+    Stage1Config.include_parent_terminals promoted prior formulas into the
+    terminal pool, trees may also reference indices >= n_features — those
+    are intentionally not counted here, since they aren't raw features
+    (a raw feature "hidden" inside a promoted parent won't show as directly
+    present even though it's still an ancestor of what's being used)."""
     presence_history = []
     for gen in sorted(evolution_history.generation_population_ids.keys()):
         ids = evolution_history.generation_population_ids[gen]
@@ -225,7 +234,8 @@ def compute_presence_history(evolution_history, trees_by_id, n_features):
         counts = {i: 0 for i in range(n_features)}
         for tid in ids:
             for feat_idx in trees_by_id[tid].features_used():
-                counts[feat_idx] += 1
+                if feat_idx < n_features:
+                    counts[feat_idx] += 1
         presence_history.append({i: counts[i] / pop_size for i in range(n_features)})
     return presence_history
 

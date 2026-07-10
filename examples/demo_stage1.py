@@ -49,7 +49,7 @@ def main():
 
     print("\nFeature presence, last generation (protected feature 0 marked *):")
     presence_history = viz.compute_presence_history(
-        result["evolution_history"], result["trees_by_id"], len(feature_names)
+        result["evolution_history"], result["trees_by_id"], result["n_raw_features"]
     )
     last_presence = presence_history[-1]
     for idx in sorted(last_presence, key=last_presence.get, reverse=True)[:10]:

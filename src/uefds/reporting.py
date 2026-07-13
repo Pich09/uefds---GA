@@ -17,10 +17,54 @@ from __future__ import annotations
 import numpy as np
 
 
+def _head_string(X: np.ndarray, columns: list[str], n: int = 5) -> str:
+    """pandas DataFrame.head()-style preview: first n rows, aligned columns,
+    with a '...' row if there's more data than shown. Falls back to a plain
+    numpy-formatted table if pandas isn't installed."""
+    try:
+        import pandas as pd
+        with pd.option_context("display.max_columns", 12, "display.width", 120):
+            return str(pd.DataFrame(X, columns=columns).head(n))
+    except ImportError:
+        lines = ["  " + "  ".join(f"{c[:12]:>12}" for c in columns)]
+        for row in X[:n]:
+            lines.append("  " + "  ".join(f"{v:>12.4f}" for v in row))
+        if X.shape[0] > n:
+            lines.append(f"  ... ({X.shape[0] - n} more rows)")
+        return "\n".join(lines)
+
+
+def print_data_head(X: np.ndarray, feature_names: list[str], n: int = 5,
+                     label: str = "Data") -> None:
+    """pandas-style df.head(n) preview of a raw feature matrix."""
+    print(f"\n=== {label} preview (head, {min(n, X.shape[0])} of {X.shape[0]} rows) ===")
+    print(_head_string(X, feature_names, n))
+
+
 def print_input_columns(feature_names: list[str]) -> None:
     print(f"\n=== Stage 1 input columns ({len(feature_names)}) ===")
     for i, name in enumerate(feature_names):
         print(f"  X{i}: {name}")
+
+
+def print_baseline_performance(X: np.ndarray, y: np.ndarray, feature_names: list[str],
+                                task: str = "classification", n_folds: int = 3,
+                                seed: int = 0, n_preview: int = 5) -> dict:
+    """Trains on every raw feature (no evolution) so the user has a reference
+    point to compare Stage 1/2 output against, instead of only ever seeing
+    the final evolved metrics. Returns the same dict as evaluate_subset."""
+    from .model_engine import evaluate_subset
+
+    metric_name = "AUC" if task == "classification" else "R^2"
+    result = evaluate_subset(X, y, list(range(X.shape[1])), task=task,
+                              n_folds=n_folds, seed=seed)
+    print(f"\n=== Baseline (all {len(feature_names)} raw feature(s), before Stage 1) ===")
+    for i, name in enumerate(feature_names):
+        print(f"  X{i}: {name}")
+    print_data_head(X, feature_names, n=n_preview, label="Raw feature")
+    print(f"\n  Baseline {metric_name} ({n_folds}-fold CV, raw features only): "
+          f"{result['performance']:.4f}  (stability={result['stability']:.4f})")
+    return result
 
 
 def print_new_formulas(history, generation: int, feature_names: list[str] | None = None) -> None:
@@ -59,12 +103,6 @@ def materialize_dataset(trees_by_id: dict, tree_ids: list[int], X: np.ndarray,
 
     if show_data:
         print(f"\n=== Materialized dataset: {data.shape[0]} rows x {data.shape[1]} columns ===")
-        print("  columns:", columns)
-        header = "  " + "  ".join(f"{c[:12]:>12}" for c in columns)
-        print(header)
-        for row in data[:n_preview]:
-            print("  " + "  ".join(f"{v:>12.4f}" for v in row))
-        if data.shape[0] > n_preview:
-            print(f"  ... ({data.shape[0] - n_preview} more rows)")
+        print_data_head(data, columns, n=n_preview, label="Materialized dataset")
 
     return {"columns": columns, "data": data}

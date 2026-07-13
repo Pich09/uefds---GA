@@ -15,6 +15,7 @@ from .tree import (
     ExpressionTree, random_population,
     subtree_swap_two_children, combination_merge, mutate,
     BREEDING_WEIGHTS,
+    random_atomic_population, combine_terminal_indices,
 )
 from .operators import OperatorLearner
 from .fitness import (
@@ -23,7 +24,10 @@ from .fitness import (
 )
 from .hall_of_fame import HallOfFame, HallOfFameEntry
 from .evolution_history import EvolutionHistory
-from .reporting import print_input_columns, print_new_formulas, print_final_formulas
+from .reporting import (
+    print_input_columns, print_new_formulas, print_final_formulas,
+    print_baseline_performance,
+)
 from .iv_gate import compute_iv, screen_raw_features, IVFeatureStore
 
 
@@ -32,10 +36,12 @@ class Stage1Config:
                  no_improve_stop=5, task="classification", weights=None,
                  presence_quota_k=3, protected_features=None, seed=0,
                  show_best_tree_each_generation=False, show_columns=False,
+                 show_baseline_performance=False, baseline_cv_folds=3,
                  enable_iv_gate=False, iv_threshold=0.02, iv_bins=10,
                  iv_stability_epsilon=1e-4, iv_patience=3,
                  include_parent_terminals=True, max_parent_terminals=None,
-                 parent_iv_threshold=None):
+                 parent_iv_threshold=None, evolution_mode="elitism",
+                 generational_k_choices=(2, 3), protect_raw_features=True):
         self.population_size = population_size
         self.n_generations = n_generations
         self.elite_frac = elite_frac
@@ -47,6 +53,8 @@ class Stage1Config:
         self.seed = seed
         self.show_best_tree_each_generation = show_best_tree_each_generation
         self.show_columns = show_columns  # print raw/new/final column names at each checkpoint
+        self.show_baseline_performance = show_baseline_performance  # train on raw features
+        self.baseline_cv_folds = baseline_cv_folds                  # before Stage 1 starts
 
         # IV gate (binary classification only): pre-filters raw features by IV,
         # then gates every derived feature into a cumulative store, and rolls
@@ -56,6 +64,11 @@ class Stage1Config:
         self.iv_bins = iv_bins
         self.iv_stability_epsilon = iv_stability_epsilon
         self.iv_patience = iv_patience
+        # If True (default), the IV pre-filter never actually drops a raw
+        # input column -- low-IV raw features are still reported but kept
+        # available as terminals. Set False to restore the old
+        # drop-below-threshold behavior.
+        self.protect_raw_features = protect_raw_features
 
         # Terminals aren't limited to raw input columns: each generation's
         # elite "parent" individuals get appended to the working feature
@@ -66,6 +79,20 @@ class Stage1Config:
         self.max_parent_terminals = max_parent_terminals  # None = uncapped; else total promoted-parent cap
         self.parent_iv_threshold = parent_iv_threshold    # None = no IV gate on promotion; else min IV to qualify
                                                             # (requires a binary target, same as enable_iv_gate)
+
+        # evolution_mode="elitism" (default): current scheme -- tournament
+        # selection across the whole scored population, elitism carries the
+        # reigning best forward unchanged, breeding mixes subtree-swap /
+        # combination-merge / mutation-only (BREEDING_WEIGHTS).
+        #
+        # evolution_mode="generational": a stricter reading of "genetic
+        # algorithm" -- gen 0 is one random operation applied directly to
+        # raw terminals (no randomly-grown deep trees), and every later
+        # generation is built ONLY by combining 2-3 individuals sampled
+        # (fitness-weighted) from the immediately preceding generation.
+        # No elitism carryover, no cross-generation selection.
+        self.evolution_mode = evolution_mode
+        self.generational_k_choices = generational_k_choices  # how many parents to fold per child
 
 
 def _tournament_select(scored: list[tuple[ExpressionTree, float]],
@@ -125,16 +152,25 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
     if config.enable_iv_gate:
         screen = screen_raw_features(X, y, feature_names, threshold=config.iv_threshold,
                                       bins=config.iv_bins)
-        if screen["dropped"]:
+        if screen["dropped"] and not config.protect_raw_features:
             print(f"[IV gate] dropping {len(screen['dropped'])} raw feature(s) "
                   f"with IV < {config.iv_threshold}:")
             for name, iv in screen["dropped"]:
                 print(f"    {name}: IV={iv:.4f}")
-        X, feature_names = screen["X"], screen["feature_names"]
-        if X.shape[1] == 0:
-            raise ValueError("IV gate dropped every raw feature; lower iv_threshold "
-                              "or double-check the target/id column selection.")
-        print(f"[IV gate] kept {len(feature_names)} raw feature(s) with IV >= {config.iv_threshold}")
+            X, feature_names = screen["X"], screen["feature_names"]
+            if X.shape[1] == 0:
+                raise ValueError("IV gate dropped every raw feature; lower iv_threshold "
+                                  "or double-check the target/id column selection.")
+            print(f"[IV gate] kept {len(feature_names)} raw feature(s) with IV >= {config.iv_threshold}")
+        elif screen["dropped"]:
+            print(f"[IV gate] {len(screen['dropped'])} raw feature(s) below IV < {config.iv_threshold} "
+                  f"(kept anyway -- protect_raw_features=True):")
+            for name, iv in screen["dropped"]:
+                print(f"    {name}: IV={iv:.4f}")
+            print(f"[IV gate] {len(feature_names)} raw feature(s) available to Stage 1 "
+                  f"({len(feature_names) - len(screen['dropped'])} with IV >= {config.iv_threshold})")
+        else:
+            print(f"[IV gate] kept {len(feature_names)} raw feature(s) with IV >= {config.iv_threshold}")
         iv_store = IVFeatureStore(threshold=config.iv_threshold)
         raw_feature_names_kept = list(feature_names)
 
@@ -147,10 +183,16 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
     history = EvolutionHistory()
     trees_by_id: dict[int, ExpressionTree] = {}
 
+    if config.show_baseline_performance:
+        print_baseline_performance(X, y, feature_names, task=config.task,
+                                    n_folds=config.baseline_cv_folds, seed=config.seed)
     if config.show_columns:
         print_input_columns(feature_names)
 
-    pop = random_population(config.population_size, n_features, rng)
+    if config.evolution_mode == "generational":
+        pop = random_atomic_population(config.population_size, n_features, rng, op_learner)
+    else:
+        pop = random_population(config.population_size, n_features, rng)
     best_fitness_so_far = -np.inf
     generations_without_improvement = 0
 
@@ -226,7 +268,7 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
         # --- Breeding: elitism + weighted breeding operators (spec §5.3, §5.7) ---
         scored_for_selection.sort(key=lambda t: t[1], reverse=True)
         n_elite = max(1, int(config.elite_frac * config.population_size))
-        next_pop = [t.clone() for t, _ in scored_for_selection[:n_elite]]
+        next_gen_num = gen + 1
 
         if config.include_parent_terminals:
             new_cols, new_names = [], []
@@ -249,43 +291,81 @@ def run_stage1(X: np.ndarray, y: np.ndarray, feature_names: list[str],
                 feature_names = feature_names + new_names
                 n_features = X.shape[1]
 
-        breeding_ops = list(BREEDING_WEIGHTS.keys())
-        breeding_probs = list(BREEDING_WEIGHTS.values())
-        next_gen_num = gen + 1
+        if config.evolution_mode == "generational":
+            # Every child is combined ONLY from this generation's individuals
+            # (fitness-weighted) -- no elitism clones, no cross-generation
+            # tournament selection, no subtree-swap crossover. Each chosen
+            # parent is materialized as a new terminal column (evaluated
+            # once, cached per generation) so child depth stays constant
+            # instead of compounding across generations.
+            next_pop = []
+            promoted_col_by_tree_id: dict[int, int] = {}
+            fitnesses = np.array([max(f, 0.0) + 1e-6 for _, f in scored_for_selection])
+            probs = fitnesses / fitnesses.sum()
 
-        while len(next_pop) < config.population_size:
-            choice = rng.choice(breeding_ops, p=breeding_probs)
+            while len(next_pop) < config.population_size:
+                k = min(int(rng.choice(config.generational_k_choices)), len(scored_for_selection))
+                idxs = rng.choice(len(scored_for_selection), size=k, replace=False, p=probs)
+                chosen = [scored_for_selection[i][0] for i in idxs]
 
-            if choice == "subtree_swap_two_children":
-                pa = _tournament_select(scored_for_selection, rng)
-                pb = _tournament_select(scored_for_selection, rng)
-                ca, cb = subtree_swap_two_children(pa, pb, rng, generation=next_gen_num)
-                for pre_mutation_child in (ca, cb):
-                    history.log_individual(pre_mutation_child, feature_names=feature_names)
-                    c = mutate(pre_mutation_child, rng, n_features, op_learner, generation=next_gen_num)
-                    if c is not pre_mutation_child:
-                        history.log_individual(c, feature_names=feature_names)
-                    if c.is_valid() and len(next_pop) < config.population_size:
-                        next_pop.append(c)
+                col_indices = []
+                for t in chosen:
+                    if t.tree_id not in promoted_col_by_tree_id:
+                        X = np.column_stack([X, t.evaluate(X)])
+                        feature_names = feature_names + [t.to_string(feature_names)]
+                        n_features = X.shape[1]
+                        promoted_col_by_tree_id[t.tree_id] = n_features - 1
+                    col_indices.append(promoted_col_by_tree_id[t.tree_id])
 
-            elif choice == "combination_merge":
-                pa = _tournament_select(scored_for_selection, rng)
-                pb = _tournament_select(scored_for_selection, rng)
-                pre_mutation_child = combination_merge(pa, pb, rng, op_learner, generation=next_gen_num)
+                pre_mutation_child = combine_terminal_indices(
+                    col_indices, [t.tree_id for t in chosen], rng, next_gen_num, op_learner,
+                )
                 history.log_individual(pre_mutation_child, feature_names=feature_names)
                 child = mutate(pre_mutation_child, rng, n_features, op_learner, generation=next_gen_num)
                 if child is not pre_mutation_child:
                     history.log_individual(child, feature_names=feature_names)
-                next_pop.append(child if child.is_valid() else pa.clone())
-
-            else:  # mutation_only
-                parent = _tournament_select(scored_for_selection, rng)
-                child = mutate(parent, rng, n_features, op_learner,
-                                mutation_rate=1.0, generation=next_gen_num)
-                if child is not parent:
-                    history.log_individual(child, feature_names=feature_names)
                 if child.is_valid():
                     next_pop.append(child)
+
+        else:
+            next_pop = [t.clone() for t, _ in scored_for_selection[:n_elite]]
+
+            breeding_ops = list(BREEDING_WEIGHTS.keys())
+            breeding_probs = list(BREEDING_WEIGHTS.values())
+
+            while len(next_pop) < config.population_size:
+                choice = rng.choice(breeding_ops, p=breeding_probs)
+
+                if choice == "subtree_swap_two_children":
+                    pa = _tournament_select(scored_for_selection, rng)
+                    pb = _tournament_select(scored_for_selection, rng)
+                    ca, cb = subtree_swap_two_children(pa, pb, rng, generation=next_gen_num)
+                    for pre_mutation_child in (ca, cb):
+                        history.log_individual(pre_mutation_child, feature_names=feature_names)
+                        c = mutate(pre_mutation_child, rng, n_features, op_learner, generation=next_gen_num)
+                        if c is not pre_mutation_child:
+                            history.log_individual(c, feature_names=feature_names)
+                        if c.is_valid() and len(next_pop) < config.population_size:
+                            next_pop.append(c)
+
+                elif choice == "combination_merge":
+                    pa = _tournament_select(scored_for_selection, rng)
+                    pb = _tournament_select(scored_for_selection, rng)
+                    pre_mutation_child = combination_merge(pa, pb, rng, op_learner, generation=next_gen_num)
+                    history.log_individual(pre_mutation_child, feature_names=feature_names)
+                    child = mutate(pre_mutation_child, rng, n_features, op_learner, generation=next_gen_num)
+                    if child is not pre_mutation_child:
+                        history.log_individual(child, feature_names=feature_names)
+                    next_pop.append(child if child.is_valid() else pa.clone())
+
+                else:  # mutation_only
+                    parent = _tournament_select(scored_for_selection, rng)
+                    child = mutate(parent, rng, n_features, op_learner,
+                                    mutation_rate=1.0, generation=next_gen_num)
+                    if child is not parent:
+                        history.log_individual(child, feature_names=feature_names)
+                    if child.is_valid():
+                        next_pop.append(child)
 
         _enforce_presence_quota(next_pop, config.presence_quota_k,
                                  config.protected_features, rng)

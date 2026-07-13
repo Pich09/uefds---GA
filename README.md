@@ -217,13 +217,42 @@ print(f"terminal pool size: {result['X_used'].shape[1]}")  # n_raw_features + pr
 
 Because the terminal pool can grow beyond the original raw `X`, always use `result["X_used"]` / `result["feature_names_used"]` — never the original `X`/`feature_names` — for anything downstream that re-evaluates Stage 1 trees (compression, `materialize_dataset`, visualization). `result["n_raw_features"]` tells you how many of those columns are original raw features vs. promoted parents.
 
-## 8) Column Reporting and Dataset Materialization
+## 7b) Evolution Mode: Elitism (default) vs. Generational
 
-`Stage1Config(show_columns=True)` prints the input column names before Stage 1 starts, the newly created formulas each generation, and the final Hall of Fame formulas at the end — useful for following what the GA is actually building without digging through tree objects. The same building blocks are exported individually:
+`Stage1Config.evolution_mode` selects how Stage 1 breeds each generation:
+
+- `"elitism"` (default): tournament selection across the whole scored population; the reigning best individual(s) are cloned forward unchanged each round (elitism) until something beats them; breeding mixes subtree-swap crossover, combination-merge, and mutation-only. This is what every other example in this README uses.
+- `"generational"`: a stricter, literal reading of "genetic algorithm". Generation 0 is one random operation applied directly to raw features (e.g. `log(age)`, not a randomly-grown deep tree). Every later generation is built *only* by combining 2-3 individuals sampled (fitness-weighted) from the immediately preceding generation — no elitism carryover, no cross-generation selection, no subtree-level crossover. Each combined parent is materialized as a new terminal column first (the same trick `include_parent_terminals` uses), so child tree depth stays constant across generations instead of compounding.
 
 ```python
-from uefds import print_input_columns, print_new_formulas, print_final_formulas, materialize_dataset
+config = Stage1Config(
+    task="classification",
+    evolution_mode="generational",
+    generational_k_choices=(2, 3),   # how many previous-generation parents to fold into each child
+    include_parent_terminals=False,  # generational mode already grows its own terminal pool each round
+)
+result = run_stage1(X, y, feature_names, config)
+```
 
+See `examples/demo_generational_mode.py` for a full run, and compare its generation-by-generation lineage (every champion's `parent_ids` trace back 2-3 individuals from the immediately preceding generation) against `demo_stage1.py`'s log under the default mode, where the same tree/tree_id often wins "best of generation" for several rounds in a row before anything beats it.
+
+## 8) Column Reporting and Dataset Materialization
+
+`Stage1Config(show_columns=True)` prints the input column names before Stage 1 starts, the newly created formulas each generation, and the final Hall of Fame formulas at the end — useful for following what the GA is actually building without digging through tree objects.
+
+`Stage1Config(show_baseline_performance=True)` runs one extra step before Stage 1 starts: it trains on the raw, un-evolved feature set (k-fold CV via the same XGBoost model engine Stage 2 uses) and prints that baseline AUC/R² alongside the raw feature names. This gives you a fixed reference point to compare each stage's output against as it happens, instead of only seeing a final number after the whole pipeline finishes:
+
+```python
+config = Stage1Config(task="classification", show_baseline_performance=True, baseline_cv_folds=3)
+result = run_stage1(X, y, feature_names, config)
+```
+
+Combine with `show_columns=True`, `show_best_tree_each_generation=True` (Stage 1) and `Stage2Config(show_best_subset_each_generation=True)` to see the raw-feature baseline, every generation's newly created formulas/subsets, and the final result — full progress end to end rather than just the final artifact. The same building blocks are exported individually:
+
+```python
+from uefds import print_input_columns, print_new_formulas, print_final_formulas, print_baseline_performance, materialize_dataset
+
+print_baseline_performance(X, y, feature_names, task="classification")
 print_input_columns(feature_names)
 print_new_formulas(result["evolution_history"], generation=3, feature_names=result["feature_names_used"])
 print_final_formulas(result["hall_of_fame"], n=10)
@@ -325,6 +354,30 @@ $$
 
 4. Perform hierarchical clustering.
 5. Keep one representative survivor per cluster (highest fitness).
+
+### Protecting Raw Input Features From Elimination
+
+By default, nothing guarantees a raw input feature survives all the way through: the IV pre-filter can drop it before Stage 1 even runs, and Stage 1's Hall of Fame practically never contains a raw feature on its own (every tree wraps at least one operator around its terminals), so compression/Stage 2 never see it as a candidate at all. Two settings close that gap end to end:
+
+- `Stage1Config.protect_raw_features=True` (**default**): the IV pre-filter still computes and reports each raw feature's IV, but never actually drops a raw column from `X` — set `False` to restore the old drop-below-`iv_threshold` behavior.
+- `build_candidate_library(..., n_protected_raw=result["n_raw_features"])`: adds the raw input features to the candidate library as their own identity candidates (formula = the feature's own name), unconditionally, bypassing correlation-clustering. They're prepended, so their indices are always `range(n_protected_raw)`.
+- `Stage2Config(protected_candidate_indices=list(range(n_protected_raw)))`: forces those candidate indices to stay selected (`mask=True`) through every generation's crossover, union-merge, and mutation, so they can never be bred out of the final subset.
+
+```python
+n_raw = stage1_result["n_raw_features"]
+candidates = build_candidate_library(
+    stage1_result["hall_of_fame"], stage1_result["trees_by_id"],
+    stage1_result["X_used"], stage1_result["feature_names_used"],
+    tau=0.9, top_n=30, n_protected_raw=n_raw,
+)
+stage2_result = run_stage2(
+    candidates, X_candidates, y,
+    Stage2Config(task="classification", min_features=n_raw, max_features=10,
+                 protected_candidate_indices=list(range(n_raw))),
+)
+```
+
+See `examples/demo_raw_feature_protection.py` for a full run confirming every raw feature survives the IV pre-filter, compression, and all 8 Stage 2 generations into the final subset.
 
 Each compressed candidate stores:
 

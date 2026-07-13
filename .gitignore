@@ -8,3 +8,5 @@ dist/
 venv/
 *.Identifier
 CHECKPOINT.md
+examples/run_logs/
+examples/report_out/

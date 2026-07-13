@@ -26,6 +26,8 @@ def main():
         Stage1Config(
             population_size=40, n_generations=15, task="classification",
             protected_features=[0], seed=42,
+            show_baseline_performance=True,
+            show_columns=True,
             show_best_tree_each_generation=True,
         ),
     )

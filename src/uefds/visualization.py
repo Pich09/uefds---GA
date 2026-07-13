@@ -135,10 +135,22 @@ def plot_tree(tree, feature_names=None, ax=None, title=None,
 # =======================================================================
 
 def plot_generation_gallery(evolution_history, trees_by_id, feature_names=None,
-                             generations=None, n_cols=4, figsize_per_cell=(3.2, 2.6)):
-    """Grid of the *best* tree from each chosen generation, reading directly
-    from ``evolution_history.generation_best_id`` + ``trees_by_id`` (both
-    returned by ``run_stage1``) — no separate snapshot storage needed.
+                             generations=None, n_cols=4, figsize_per_cell=(3.2, 2.6),
+                             mode="new"):
+    """Grid of one tree per chosen generation, reading directly from
+    ``evolution_history`` + ``trees_by_id`` (both returned by ``run_stage1``)
+    — no separate snapshot storage needed.
+
+    ``mode``:
+      - "new" (default): the best individual actually *created* that
+        generation (``record.generation == gen``), i.e. what elitism/breeding
+        produced this round. Under elitism, the running champion is cloned
+        forward with its original tree_id/generation unchanged once nothing
+        beats it, so "overall" mode below tends to repeat the same tree in
+        every later cell — "new" instead shows the generation-by-generation
+        evolution actually happening, even while the champion holds.
+      - "overall": the best-of-run-so-far in that generation
+        (``evolution_history.generation_best_id``) — the prior behavior.
 
     ``generations`` optionally restricts which generation indices to show
     (default: all of them, evenly subsampled to at most 12).
@@ -162,18 +174,38 @@ def plot_generation_gallery(evolution_history, trees_by_id, feature_names=None,
     axes = axes.flatten() if n > 1 else [axes]
 
     for ax_idx, gen in enumerate(generations):
-        best_id = evolution_history.generation_best_id[gen]
-        tree = trees_by_id[best_id]
-        fitness = evolution_history.records[best_id].fitness
-        title = f"Gen {gen} (fit={fitness:.3f})"
+        display_id = _pick_generation_display_id(evolution_history, gen, mode)
+        tree = trees_by_id[display_id]
+        rec = evolution_history.records[display_id]
+        tag = "" if rec.generation == gen else f", from gen {rec.generation}"
+        title = f"Gen {gen} (fit={rec.fitness:.3f}{tag})"
         plot_tree(tree, feature_names=feature_names, ax=axes[ax_idx], title=title)
 
     for ax_idx in range(len(generations), len(axes)):
         axes[ax_idx].axis("off")
 
-    fig.suptitle("Best discovered feature per generation", fontsize=12)
+    suptitle = ("Best newly-created feature per generation" if mode == "new"
+                else "Best discovered feature per generation")
+    fig.suptitle(suptitle, fontsize=12)
     fig.tight_layout()
     return fig, axes
+
+
+def _pick_generation_display_id(evolution_history, gen, mode):
+    if mode == "overall":
+        return evolution_history.generation_best_id[gen]
+    if mode != "new":
+        raise ValueError(f"mode must be 'new' or 'overall', got {mode!r}")
+
+    ids = evolution_history.generation_population_ids[gen]
+    new_ids = [tid for tid in ids if evolution_history.records[tid].generation == gen]
+    if not new_ids:
+        # Degenerate case (e.g. every bred child was invalid this round and
+        # the population is entirely elite carryovers): fall back to the
+        # overall best rather than crashing.
+        return evolution_history.generation_best_id[gen]
+    return max(new_ids, key=lambda tid: evolution_history.records[tid].fitness
+               if evolution_history.records[tid].fitness is not None else float("-inf"))
 
 
 # =======================================================================

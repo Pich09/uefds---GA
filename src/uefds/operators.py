@@ -9,10 +9,16 @@ toward historically successful operators.
 import numpy as np
 
 EPS = 1e-6  # guards against divide-by-zero / log(0), per spec §5.1
+MAX_MAGNITUDE = 1e6  # bounds compounding across many chained/nested operator applications --
+                      # without this, values stay individually finite (so nan/inf scrubbing
+                      # never triggers) but can still compound to ~1e300+ magnitudes over enough
+                      # generations, which overflows XGBoost's internal computation downstream
+                      # even though the array itself contains no nan/inf.
 
 
 def _safe(x):
-    return np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+    x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+    return np.clip(x, -MAX_MAGNITUDE, MAX_MAGNITUDE)
 
 
 # ---------------------------------------------------------------------

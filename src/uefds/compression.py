@@ -81,10 +81,22 @@ def compress_features(hall_of_fame_entries: list, feature_values_by_id: dict[int
 
 def build_candidate_library(hof, trees_by_id: dict[int, "ExpressionTree"],
                              X: np.ndarray, feature_names: list[str],
-                             tau: float = 0.9, top_n: int = 500) -> list[CandidateFeature]:
+                             tau: float = 0.9, top_n: int = 500,
+                             n_protected_raw: int = 0) -> list[CandidateFeature]:
     """Convenience wrapper: takes the raw Hall of Fame + original tree objects,
     re-evaluates each formula on X, then compresses. Use this directly from
-    the Stage 1 output plus the original ExpressionTree objects you kept."""
+    the Stage 1 output plus the original ExpressionTree objects you kept.
+
+    n_protected_raw: if > 0, the first n_protected_raw columns of X/feature_names
+        (i.e. result["n_raw_features"] from run_stage1 -- the original raw
+        input features, before any promoted-parent columns) are added as
+        their own identity CandidateFeature (formula = the raw feature's own
+        name) UNCONDITIONALLY, bypassing correlation-clustering entirely, so
+        raw features are never eliminated by compression. They're prepended,
+        so their indices in the returned list are always range(n_protected_raw)
+        -- pass that directly as Stage2Config.protected_candidate_indices to
+        also guarantee they survive Stage 2's subset selection.
+    """
     candidates = hof.by_overall[:top_n]
     feature_values_by_id = {
         e.tree_id: trees_by_id[e.tree_id].evaluate(X)
@@ -94,5 +106,15 @@ def build_candidate_library(hof, trees_by_id: dict[int, "ExpressionTree"],
         e.tree_id: trees_by_id[e.tree_id].node_count()
         for e in candidates if e.tree_id in trees_by_id
     }
-    return compress_features(candidates, feature_values_by_id, tau=tau,
-                              complexity_by_id=complexity_by_id)
+    survivors = compress_features(candidates, feature_values_by_id, tau=tau,
+                                   complexity_by_id=complexity_by_id)
+    if n_protected_raw <= 0:
+        return survivors
+
+    n = min(n_protected_raw, X.shape[1])
+    raw_candidates = [
+        CandidateFeature(tree_id=-(i + 1), formula=feature_names[i], fitness=1.0,
+                          values=X[:, i], complexity=1)
+        for i in range(n)
+    ]
+    return raw_candidates + survivors

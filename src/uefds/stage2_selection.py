@@ -69,7 +69,8 @@ class Stage2Config:
                  no_improve_stop=5, task="classification", cv_folds=3,
                  min_features=2, max_features=None, weights=None,
                  corr_threshold=0.9, shap_ratio_threshold=0.1, seed=0,
-                 show_best_subset_each_generation=False):
+                 show_best_subset_each_generation=False,
+                 protected_candidate_indices=None):
         self.population_size = population_size
         self.n_generations = n_generations
         self.elite_frac = elite_frac
@@ -83,19 +84,27 @@ class Stage2Config:
         self.shap_ratio_threshold = shap_ratio_threshold
         self.seed = seed
         self.show_best_subset_each_generation = show_best_subset_each_generation
+        # Candidate indices (e.g. build_candidate_library's n_protected_raw
+        # range -- the raw input features) that must stay selected (mask=True)
+        # in every chromosome, forever: random init, crossover, union-merge,
+        # and mutation all force these bits back on, so they can never be
+        # bred/mutated out of the final subset.
+        self.protected_candidate_indices = list(protected_candidate_indices or [])
 
 
 def _random_mask(n_candidates: int, min_features: int, max_features: int,
-                  rng: np.random.Generator) -> np.ndarray:
+                  rng: np.random.Generator, protected=()) -> np.ndarray:
     k = rng.integers(min_features, max_features + 1)
     mask = np.zeros(n_candidates, dtype=bool)
     chosen = rng.choice(n_candidates, size=k, replace=False)
     mask[chosen] = True
+    for idx in protected:
+        mask[idx] = True
     return mask
 
 
-def _random_population(size, n_candidates, min_features, max_features, rng):
-    return [SubsetChromosome(_random_mask(n_candidates, min_features, max_features, rng),
+def _random_population(size, n_candidates, min_features, max_features, rng, protected=()):
+    return [SubsetChromosome(_random_mask(n_candidates, min_features, max_features, rng, protected),
                               generation=0, parent_ids=[], origin_op="random_init")
             for _ in range(size)]
 
@@ -121,29 +130,39 @@ def uniform_crossover_two_children(parent_a: SubsetChromosome, parent_b: SubsetC
 
 
 def union_merge(parent_a: SubsetChromosome, parent_b: SubsetChromosome,
-                 rng: np.random.Generator, max_features: int, generation: int
-                 ) -> SubsetChromosome:
+                 rng: np.random.Generator, max_features: int, generation: int,
+                 protected=()) -> SubsetChromosome:
     """Union of both parents' selected features, trimmed down to max_features
     if needed (random trim) — the Stage 2 analogue of Stage 1's combination_merge."""
     union_mask = parent_a.mask | parent_b.mask
     idxs = np.where(union_mask)[0]
     if len(idxs) > max_features:
-        keep = rng.choice(idxs, size=max_features, replace=False)
+        protected_set = set(protected)
+        forced = [i for i in idxs if i in protected_set]
+        trimmable = [i for i in idxs if i not in protected_set]
+        n_keep = max(max_features - len(forced), 0)
+        keep = rng.choice(trimmable, size=min(n_keep, len(trimmable)), replace=False) if trimmable else []
         union_mask = np.zeros_like(union_mask)
-        union_mask[keep] = True
+        union_mask[forced] = True
+        if len(keep):
+            union_mask[keep] = True
+    for idx in protected:
+        union_mask[idx] = True
     return parent_a.derive(union_mask, [parent_a.subset_id, parent_b.subset_id],
                             "union_merge", generation)
 
 
 def mutate_subset(chrom: SubsetChromosome, rng: np.random.Generator,
                    min_features: int, max_features: int, generation: int,
-                   flip_prob: float = None) -> SubsetChromosome:
+                   flip_prob: float = None, protected=()) -> SubsetChromosome:
     """Bit-flip mutation; flip_prob defaults inversely to subset size so
     larger subsets don't just keep growing (spec §7, breeding discussion)."""
     n = len(chrom.mask)
     p = flip_prob if flip_prob is not None else max(1.0 / max(chrom.n_features(), 1), 1.0 / n)
     flips = rng.random(n) < p
     new_mask = chrom.mask ^ flips
+    for idx in protected:
+        new_mask[idx] = True
 
     count = new_mask.sum()
     if count < min_features:
@@ -152,9 +171,12 @@ def mutate_subset(chrom: SubsetChromosome, rng: np.random.Generator,
             turn_on = rng.choice(off_idxs, size=min(min_features - count, len(off_idxs)), replace=False)
             new_mask[turn_on] = True
     elif count > max_features:
-        on_idxs = np.where(new_mask)[0]
-        turn_off = rng.choice(on_idxs, size=count - max_features, replace=False)
-        new_mask[turn_off] = False
+        protected_set = set(protected)
+        on_idxs = np.array([i for i in np.where(new_mask)[0] if i not in protected_set])
+        n_to_remove = min(count - max_features, len(on_idxs))
+        if n_to_remove > 0:
+            turn_off = rng.choice(on_idxs, size=n_to_remove, replace=False)
+            new_mask[turn_off] = False
 
     if not np.array_equal(new_mask, chrom.mask):
         return chrom.derive(new_mask, [chrom.subset_id], "mutation:bit_flip", generation)
@@ -263,10 +285,14 @@ def run_stage2(candidate_features: list, X_candidates: np.ndarray, y: np.ndarray
     n_candidates = len(candidate_features)
     if config.max_features is None:
         config.max_features = min(n_candidates, 30)
+    protected = config.protected_candidate_indices
+    if len(protected) > config.max_features:
+        raise ValueError(f"protected_candidate_indices has {len(protected)} entries but "
+                          f"max_features={config.max_features}; raise max_features to fit them.")
 
     history = SelectionHistory()
     pop = _random_population(config.population_size, n_candidates,
-                              config.min_features, config.max_features, rng)
+                              config.min_features, config.max_features, rng, protected)
     best_fitness_so_far = -np.inf
     no_improve = 0
 
@@ -304,19 +330,21 @@ def run_stage2(candidate_features: list, X_candidates: np.ndarray, y: np.ndarray
                 pb = _tournament_select(scored_for_selection, rng)
                 ca, cb = uniform_crossover_two_children(pa, pb, rng, next_gen)
                 for c in (ca, cb):
-                    c = mutate_subset(c, rng, config.min_features, config.max_features, next_gen)
+                    c = mutate_subset(c, rng, config.min_features, config.max_features,
+                                       next_gen, protected=protected)
                     if len(next_pop) < config.population_size:
                         next_pop.append(c)
             elif choice == "union_merge":
                 pa = _tournament_select(scored_for_selection, rng)
                 pb = _tournament_select(scored_for_selection, rng)
-                child = union_merge(pa, pb, rng, config.max_features, next_gen)
+                child = union_merge(pa, pb, rng, config.max_features, next_gen, protected=protected)
                 next_pop.append(mutate_subset(child, rng, config.min_features,
-                                               config.max_features, next_gen))
+                                               config.max_features, next_gen, protected=protected))
             else:
                 parent = _tournament_select(scored_for_selection, rng)
                 next_pop.append(mutate_subset(parent, rng, config.min_features,
-                                               config.max_features, next_gen, flip_prob=0.2))
+                                               config.max_features, next_gen, flip_prob=0.2,
+                                               protected=protected))
         pop = next_pop
 
     best_id = max(history.records, key=lambda sid: history.records[sid]["fitness"])

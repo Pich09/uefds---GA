@@ -33,6 +33,8 @@ def main():
         presence_quota_k=2,
         protected_features=[0],
         seed=42,
+        show_baseline_performance=True,
+        show_columns=True,
     )
 
     result = run_stage1(X, y, feature_names, config)

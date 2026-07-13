@@ -29,6 +29,8 @@ from .reporting import (
     print_input_columns,
     print_new_formulas,
     print_final_formulas,
+    print_baseline_performance,
+    print_data_head,
     materialize_dataset,
 )
 from .iv_gate import (
@@ -42,6 +44,7 @@ from .temporal_features import (
     build_temporal_features,
     augment_with_temporal_features,
 )
+from .html_report import generate_run_report
 
 __version__ = "0.1.0"
 
@@ -69,6 +72,8 @@ __all__ = [
     "print_input_columns",
     "print_new_formulas",
     "print_final_formulas",
+    "print_baseline_performance",
+    "print_data_head",
     "materialize_dataset",
     "compute_iv",
     "screen_raw_features",
@@ -77,4 +82,5 @@ __all__ = [
     "detect_time_series_groups",
     "build_temporal_features",
     "augment_with_temporal_features",
+    "generate_run_report",
 ]

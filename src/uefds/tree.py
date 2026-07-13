@@ -224,6 +224,65 @@ def random_population(size: int, n_features: int, rng: np.random.Generator) -> l
 
 
 # ---------------------------------------------------------------------
+# "Generational" evolution mode (Stage1Config.evolution_mode="generational"):
+# gen 0 is one random operation applied straight to raw terminals (no
+# random depth/growth), and every later generation is built purely by
+# combining 2-3 individuals sampled *only* from the immediately preceding
+# generation — no elitism carryover, no cross-generation tournament
+# selection, no subtree-level crossover. A literal, biology-flavored
+# reading of "genetic algorithm": each generation's genes come from
+# combining its direct parent generation, nothing older.
+#
+# Combination works on MATERIALIZED terminal columns, not embedded parent
+# subtrees: each chosen previous-generation individual is evaluated once and
+# appended to the working feature matrix as a new terminal column (the same
+# trick Stage1Config.include_parent_terminals already uses), and the child
+# tree just references those new terminal indices. That keeps every child's
+# depth constant (~2-3) regardless of generation number — embedding whole
+# parent subtrees instead would compound depth every round (+1 per parent
+# folded in) and blow past MAX_DEPTH within a handful of generations, at
+# which point every combination attempt fails is_valid() forever.
+# ---------------------------------------------------------------------
+
+def random_atomic_tree(n_features: int, rng: np.random.Generator, op_learner=None) -> Node:
+    """One random operation applied directly to raw terminals -- e.g.
+    ``log(age)`` or ``div(balance, age)`` -- not a randomly-grown deep tree."""
+    op_name = op_learner.sample_operator(rng) if op_learner is not None else rng.choice(OPERATOR_NAMES)
+    _, arity = OPERATORS[op_name]
+    children = [random_terminal(n_features, rng) for _ in range(arity)]
+    return Node(op=op_name, children=children)
+
+
+def random_atomic_population(size: int, n_features: int, rng: np.random.Generator,
+                              op_learner=None) -> list[ExpressionTree]:
+    return [ExpressionTree(random_atomic_tree(n_features, rng, op_learner),
+                            generation=0, parent_ids=[], origin_op="random_init")
+            for _ in range(size)]
+
+
+def combine_terminal_indices(indices: list[int], parent_ids: list[int],
+                              rng: np.random.Generator, generation: int,
+                              op_learner=None) -> ExpressionTree:
+    """Builds one new individual referencing the given (already-materialized)
+    terminal column indices, nesting binary operators to fold k indices into
+    one tree -- e.g. for k=3: op2(op1(X[i0], X[i1]), X[i2]). ``parent_ids``
+    carries the originating tree_ids through for lineage tracing even though
+    their subtrees aren't literally embedded."""
+    binary_ops = [n for n in OPERATOR_NAMES if OPERATORS[n][1] == 2]
+
+    def pick_binary_op():
+        return (op_learner.sample_operator(rng, arity=2) if op_learner is not None
+                else rng.choice(binary_ops))
+
+    acc = Node(feature_idx=indices[0])
+    for idx in indices[1:]:
+        acc = Node(op=pick_binary_op(), children=[acc, Node(feature_idx=idx)])
+
+    return ExpressionTree(acc, generation=generation, parent_ids=parent_ids,
+                           origin_op="generational_combine")
+
+
+# ---------------------------------------------------------------------
 # Breeding operators (spec §5.3): weighted choice of
 #   subtree_swap_two_children (0.7) / combination_merge (0.2) / mutation_only (0.1)
 #
